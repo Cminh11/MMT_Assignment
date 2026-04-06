@@ -312,4 +312,16 @@ class Response():
         else:
             return self.build_notfound()
 
-        return self._header + self._content
+        content_len, content = self.build_content(path, base_dir)
+        if content_len < 0:
+            return self.build_notfound()
+
+        content_type = self.headers.get("Content-Type", "text/plain")
+        header = (
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: {}\r\n"
+            "Content-Length: {}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).format(content_type, content_len).encode("utf-8")
+        return header + content

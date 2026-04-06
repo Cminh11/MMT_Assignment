@@ -105,21 +105,25 @@ class HttpAdapter:
         # Response handler
         resp = self.response
 
-        # Handle the request
-        msg = conn.recv(1024).decode()
-        req.prepare(msg, routes)
-        print("[HttpAdapter] Invoke handle_client connection {}".format(addr))
+        try:
+            msg = conn.recv(1024).decode()
+            if not msg:
+                return
 
-        # Handle request hook
-        if req.hook:
-            #
-            # TODO: handle for App hook here
-            #
-            response = ""
+            req.prepare(msg, routes)
+            print("[HttpAdapter] Invoke handle_client connection {}".format(addr))
 
-        #print("[HttpAdapter] Response content {}".format(response))
-        conn.sendall(response)
-        conn.close()
+            # Execute routed hook when available (AsynapRous app mode).
+            if req.hook:
+                hook_result = req.hook(req.headers, req.body)
+                if inspect.isawaitable(hook_result):
+                    hook_result = asyncio.run(hook_result)
+                response = self._build_hook_http_response(hook_result)
+            else:
+                response = resp.build_response(req)
+            conn.sendall(response)
+        finally:
+            conn.close()
 
     async def handle_client_coroutine(self, reader, writer):
         """
@@ -138,29 +142,52 @@ class HttpAdapter:
         # Response handler
         resp = self.response
 
-        print("[HttpAdapter] Invoke handle_client_coroutine connection {})".format(addr))
         addr = writer.get_extra_info("peername")
+        print("[HttpAdapter] Invoke handle_client_coroutine connection {}".format(addr))
 
         # TODO Handle the request asynchronously
         msg = await reader.read(1024)
+        if not msg:
+            return
 
+        req.prepare(msg.decode("utf-8"), routes=self.routes or {})
 
-        req.prepare(msg.decode("utf-8"), routes={})
-
-        # Handle request hook
+        # Handle routed hook in async mode when available.
         if req.hook:
-            #
-            # TODO: handle for App hook here
-            #
-            response = ""
-
-        # Build response
-        #print("[HttpAdapter] Start **ASYNC** build_response with type {}".format(type(req)))
-        response = resp.build_response(req)
+            hook_result = req.hook(req.headers, req.body)
+            if inspect.isawaitable(hook_result):
+                hook_result = await hook_result
+            response = self._build_hook_http_response(hook_result)
+        else:
+            response = resp.build_response(req)
 
         # Send all the response asynchronously
         writer.write(response)
         await writer.drain()
+
+    def _build_hook_http_response(self, hook_result):
+        """Build a minimal HTTP 200 response from hook output."""
+        if isinstance(hook_result, bytes):
+            payload = hook_result
+            content_type = "application/json"
+        elif isinstance(hook_result, str):
+            payload = hook_result.encode("utf-8")
+            content_type = "text/plain; charset=utf-8"
+        elif hook_result is None:
+            payload = b""
+            content_type = "text/plain; charset=utf-8"
+        else:
+            payload = str(hook_result).encode("utf-8")
+            content_type = "text/plain; charset=utf-8"
+
+        header = (
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: {}\r\n"
+            "Content-Length: {}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).format(content_type, len(payload)).encode("utf-8")
+        return header + payload
 
     @property
     def extract_cookies(self, req, resp):

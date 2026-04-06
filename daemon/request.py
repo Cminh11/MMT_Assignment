@@ -111,6 +111,13 @@ class Request():
         print("[Request] prepare request missg {}".format(request))
         self.method, self.path, self.version = self.extract_request_line(request)
         print("[Request] {} path {} version {}".format(self.method, self.path, self.version))
+        if self.method is None or self.path is None:
+            return
+
+        # Parse and persist headers/body for downstream response builder.
+        self._raw_headers, self._raw_body = self.fetch_headers_body(request)
+        self.headers = self.prepare_headers(request)
+        self.body = self._raw_body
 
         #
         # @bksysnet Preapring the webapp hook with AsynapRous instance
@@ -119,7 +126,7 @@ class Request():
         # TODO manage the webapp hook in this mounting point
         #
         
-        if not routes == {}:
+        if routes:
             self.routes = routes
             print("[Request] Routing METHOD {} path {}".format(self.method, self.path))
             self.hook = routes.get((self.method, self.path))
@@ -129,18 +136,25 @@ class Request():
             # ...
             #
 
-        self._raw_heaers = ""
-        self._raw_body =  ""
-        cookies = self.headers.get('cookie', '')
-            #
-            #  TODO: implement the cookie function here
-            #        by parsing the header            #
+        cookie_header = self.headers.get("cookie", "")
+        cookies = {}
+        if cookie_header:
+            for pair in cookie_header.split(";"):
+                if "=" in pair:
+                    key, value = pair.strip().split("=", 1)
+                    cookies[key] = value
+        self.cookies = cookies
 
         return
 
     def prepare_body(self, data, files, json=None):
         self.prepare_content_length(self.body)
-        self.body = body
+        if json is not None:
+            self.body = json
+        elif data is not None:
+            self.body = data
+        else:
+            self.body = ""
         #
         # TODO prepare the request authentication
         #

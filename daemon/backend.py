@@ -43,20 +43,19 @@ Usage Example:
 import socket
 import threading
 import argparse
-
+import os
 import asyncio
 import inspect
+import selectors
 
 from .response import *
 from .httpadapter import HttpAdapter
 from .dictionary import CaseInsensitiveDict
 
-import selectors
 sel = selectors.DefaultSelector()
 
-mode_async = "callback"
-#mode_async = "coroutine"
 mode_async = "threading"
+VALID_ASYNC_MODES = {"threading", "callback", "coroutine"}
 
 def handle_client(ip, port, conn, addr, routes):
     """
@@ -76,7 +75,7 @@ def handle_client(ip, port, conn, addr, routes):
 
 
 # Callback for handling new client (itself run in sync mode)
-def handle_client_callback(server, ip, port,conn, addr, routes):
+def handle_client_callback(server, ip, port, routes):
     """
     Initialize connection instance and delegates the client handling logic to it.
 
@@ -84,11 +83,13 @@ def handle_client_callback(server, ip, port,conn, addr, routes):
     :param port (int): Port number the server is listening on.
     :param routes (dict): Dictionary of route handlers.
     """
+    try:
+        conn, addr = server.accept()
+    except BlockingIOError:
+        return
+
     print("[Backend] Invoke handle_client_callback accepted connection from {}".format(addr))
-
     daemon = HttpAdapter(ip, port, conn, addr, routes)
-
-    # Handle client
     daemon.handle_client(conn, addr, routes)
 
 
@@ -104,10 +105,10 @@ async def handle_client_coroutine(reader, writer):
     addr = writer.get_extra_info("peername")
     print("[Backend] Invoke handle_client_coroutine accepted connection from {}".format(addr))
 
-    # Handle client in asynchronous mode
-    while True:
-          daemon = HttpAdapter(None, None, None, None, None)
-           await daemon.handle_client_coroutine(reader, writer)
+    daemon = HttpAdapter(None, None, None, addr, {})
+    await daemon.handle_client_coroutine(reader, writer)
+    writer.close()
+    await writer.wait_closed()
 
 async def async_server(ip="0.0.0.0", port=7000, routes={}):
     print("[Backend] async_server **ASYNC** listening on port {}".format(port))
@@ -119,7 +120,15 @@ async def async_server(ip="0.0.0.0", port=7000, routes={}):
                isCoFunc += "**ASYNC** "
             print("   + ('{}', '{}'): {}{}".format(key[0], key[1], isCoFunc, str(value)))
 
-    async_server = await asyncio.start_server(handle_client_coroutine, ip, port)
+    async def connection_handler(reader, writer):
+        addr = writer.get_extra_info("peername")
+        print("[Backend] Invoke handle_client_coroutine accepted connection from {}".format(addr))
+        daemon = HttpAdapter(ip, port, None, addr, routes)
+        await daemon.handle_client_coroutine(reader, writer)
+        writer.close()
+        await writer.wait_closed()
+
+    async_server = await asyncio.start_server(connection_handler, ip, port)
     async with async_server:
         await async_server.serve_forever()
     return
@@ -139,7 +148,12 @@ def run_backend(ip, port, routes):
     # This global variable to configure the asynchrnous mode or not
     global mode_async
 
-    print("[Backend] run_backend with routes={}".format(routes))
+    mode_async = os.getenv("ASYNC_MODE", mode_async).strip().lower()
+    if mode_async not in VALID_ASYNC_MODES:
+        print("[Backend] Invalid ASYNC_MODE='{}', fallback to 'threading'".format(mode_async))
+        mode_async = "threading"
+
+    print("[Backend] run_backend with mode={} routes={}".format(mode_async, routes))
     # Process async stream for registering the service and terminate
     if mode_async == "coroutine":
 
@@ -163,42 +177,46 @@ def run_backend(ip, port, routes):
                print("   + ('{}', '{}'): {}{}".format(key[0], key[1], isCoFunc, str(value)))
 
         if mode_async == "callback":
-            sel.register(server, selectors.EVENT_READ, (handle_client_callback, ip, port, routes))
+            server.setblocking(False)
+            sel.register(
+                server,
+                selectors.EVENT_READ,
+                (handle_client_callback, ip, port, routes),
+            )
 
         while True:
-            # Accept connection
-            conn, addr = server.accept()
-
-            #
-            #  TODO: implement the step of the client incomping connection
-            #        using non-blocking communication
-            #          + multi-thread
-            #          + callback
-            #          + coroutine
-            #        provided handle_client routine
-            #
-
-
             # @bksysnet: We provide various mechanisms to handle client connection
             #            student can merge and provide dynamic selection later
             #            this provider simplify by using mode selection variable
             #            change global variable mode_async to select the mechanism
             if mode_async == "callback":
-               # Callback implementation - Event driven architecture
-               server.setblocking(False)
-
+               # Callback implementation - event driven architecture
                events = sel.select(timeout=None)
-               for key, mask in events:
-                   callback, ip, port, routes = key.data
-                   callback(key.fileobj, ip, port, conn, addr, routes)
+               for key, _ in events:
+                   callback, event_ip, event_port, event_routes = key.data
+                   callback(key.fileobj, event_ip, event_port, event_routes)
 
             else:
                # Baseline multi-thread implementation
-               #client_thread = threading.Thread...
+               conn, addr = server.accept()
+               client_thread = threading.Thread(
+                   target=handle_client,
+                   args=(ip, port, conn, addr, routes),
+                   daemon=True,
+               )
+               client_thread.start()
 
-
+    except KeyboardInterrupt:
+      print("[Backend] Shutdown requested")
     except socket.error as e:
       print("Socket error: {}".format(e))
+    finally:
+      try:
+          if mode_async == "callback":
+              sel.unregister(server)
+      except Exception:
+          pass
+      server.close()
 
 def create_backend(ip, port, routes={}):
     """
